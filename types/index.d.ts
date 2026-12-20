@@ -10,7 +10,11 @@ export type Entry = {
   durationMs: number
   isCleared: boolean
   link: string | null
-  /** What a waiting session wants ("Wants to run a command"); null for finished work. */
+  /**
+   * What the row says beyond its kind: what a waiting session wants ("Wants to run a command"), why a session
+   * stopped ("Stopped: You've hit your weekly limit"), or what still runs after an answer ("Answered, 1 workflow
+   * still running"); null when there is nothing to add.
+   */
   detail?: string | null
 }
 
