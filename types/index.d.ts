@@ -16,10 +16,18 @@ export type Entry = {
    * still running"); null when there is nothing to add.
    */
   detail?: string | null
+  /** Set on finished work that ended on a question: it waits for the person's answer, which `detail` puts in words. */
+  isAsk?: boolean
 }
 
-/** The waiting entries, newest first, and the time their ages were drawn at. */
-export type Inbox = { entries: Entry[]; now: number }
+/** What the desktop app's sidebar shows of a session, as its session list names it. */
+export type Mark = 'needs_input' | 'failed' | 'unread' | 'working' | 'idle'
+
+/** A row of the inbox: a session's latest ping, and the mark of the app's that it is listed under, if any. */
+export type Row = Entry & { mark?: Mark }
+
+/** The waiting rows, newest first, and the time their ages were drawn at. */
+export type Inbox = { entries: Row[]; now: number }
 
 export type Prefs = { isMuted: boolean; volume: number }
 

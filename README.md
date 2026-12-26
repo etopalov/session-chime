@@ -13,16 +13,29 @@ every session that's done and jump straight to it.
   itself wait for the end; a long background shell chimes when it ends.
 - **Needs-input ping**: a sharper double ping when a session puts a permission
   dialog, a question, or a plan approval to you, or an MCP server asks you to
-  fill in a form or open a link. This one always sounds.
+  fill in a form or open a link. This one always sounds. Work that ran at least
+  `minSeconds` and stops at a question in Claude's answer pings the same way
+  where Claude flags the question in its closing note. Where it does not, you
+  hear the done chime, and the row moves up to the ones that need you once the
+  desktop app marks the session as waiting.
 - **Failure ping**: the same ping when a turn stops on an error, however soon.
   The row gives the reason in Claude Code's own words ("Stopped: You've hit your
   weekly limit · resets …"). A session that keeps failing by itself pings once.
-- **Inbox pane**: opens on a new ping. Sessions that need you sit on top as
-  cards that say what they want ("Wants to run a command", "Has a question for
-  you"), with finished work listed below, newest first. Press Open to jump to
-  that session in the desktop app. Rows clear when you reply to that session
-  (messages the desktop app sends by itself don't count), and archived or
-  deleted sessions drop out on their own.
+- **Inbox pane**: opens in the session you are looking at when another one
+  chimes or pings (in terminals, in every open one). Sessions that need you sit
+  on top as cards that say what they want ("Wants to run a command", "Has a
+  question for you"), with finished work listed below, newest first. Press Open
+  to jump to that session in the desktop app; a row that waits for an answer
+  stays until you give one.
+- **In step with the sidebar**: in the desktop app the pane follows the marks of
+  the app's own sidebar. Finished work leaves once you open its session, or
+  after a day. What waits for you stays as long as the sidebar shows it waiting,
+  and approvals that only the app knows of, such as opening a site, are listed
+  too, though without a ping. A change can take up to half a minute to show. A
+  terminal session's row clears when you reply there. Where the app gives no
+  marks, as in a terminal and for terminal sessions, the inbox goes by what each
+  session posted in the last day. Archived and deleted sessions drop out on
+  their own.
 - **/chime**: `/chime` opens the inbox, `/chime test` plays both sounds,
   `/chime mute` and `/chime unmute` apply to every session,
   `/chime volume <0-200>` sets the volume, and `/chime clear` empties the inbox.
