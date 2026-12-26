@@ -1,211 +1,15 @@
-import { expect, mock, test } from 'claude-code/testing'
+import { expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-const HOME = '/Users/tester'
-const DIR = `${HOME}/.claude/session-chime`
-const MINE = `${DIR}/sessions/local_me.json`
-// A terminal session's own row: no desktop link, so filed under its engine id.
-const CLI = `${DIR}/sessions/cli_abc.json`
-const START = 1_800_000_000_000
+import { CLI, DIR, HOME, MINE, PANE, START, command, held, prompt, request, start, step, task, turn, world } from './world'
+import type { Agent } from './world'
 
-const PANE = {
-  plugin: 'session-chime',
-  component: 'Pane',
-  requestId: 'chime-inbox',
-  props: {
-    title: 'Sessions waiting',
-    isFocused: false,
-    bodyColumns: 60,
-    placement: 'dock',
-    scroll: { offset: 0, bodyRows: 20 },
-    view: {},
-  },
-} as const
-
-type Agent = { id: string; status: 'running' | 'completed' }
-type Task = { id: string; type: string; status: string; description: string }
-type Session = { isError: boolean; text: string }
-
-// Everything beneath the mod, in memory: files, sounds, agents, the desktop.
-function world(
-  on: On,
-  {
-    agents = [] as Agent[],
-    env = { HOME, CLAUDE_CODE_HOST_SESSION_ID: 'local_me' } as Record<string, string>,
-    sessions = {} as Record<string, Session>,
-    // Tools a settings hook beneath answers itself, so no dialog shows.
-    denied = new Set<string>(),
-    // What the desktop calls this session; a new one has no name until its first prompt.
-    named = { title: 'Billing refactor' },
-  } = {},
-) {
-  const files = new Map<string, string>()
-  const mtimes = new Map<string, number>()
-  const played: string[] = []
-  const opened: { argv: readonly string[]; cwd: string | undefined }[] = []
-  const panes: string[] = []
-  const commands: { name: string; immediate: boolean }[] = []
-  let tick = 0
-
-  mock.env(on, env)
-  const clock = mock.clock(on, { now: START })
-
-  on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'abc' }))
-  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
-  on('prompt.submit', (_, e) => ({ text: e.text }))
-  on('turn.start', (_, e) => ({ turnId: e.turnId }))
-  on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('turn.step', async function* (_, e) {
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'end_turn', usage: null } as never
-  })
-  on('classic.Stop', () => ({}))
-  on('classic.StopFailure', () => ({}))
-  on('classic.Elicitation', () => ({}))
-  on('classic.ElicitationResult', () => ({}))
-  on('classic.PostToolUse', () => ({}))
-  on('classic.PostToolUseFailure', () => ({}))
-  on('classic.UserPromptSubmit', () => ({}))
-  on('classic.PermissionRequest', (_, e) =>
-    denied.has(e.tool_name) ? { decision: { behavior: 'deny' as const, message: 'policy' } } : {},
-  )
-  on('command.register', (_, e) => {
-    commands.push({ name: e.name, immediate: e.immediate === true })
-    return { value: { command: e.name } }
-  })
-  on('ui.open', (_, e) => {
-    panes.push(e.id)
-    return { value: { isPlaced: true } }
-  })
-  on('ui.toast', () => ({ value: undefined }))
-  on('ui.log', () => ({ value: undefined }))
-  on('audio.play', (_, e) => {
-    played.push(String(e.clip.asset))
-    return { value: undefined }
-  })
-  on('agent.list', () => ({ value: agents as never }))
-  on('mcp.call', (_, e) => {
-    const id = String(e.args.session_id)
-    const found =
-      id === 'self'
-        ? { isError: false, text: JSON.stringify({ title: named.title }) }
-        : (sessions[id] ?? { isError: false, text: JSON.stringify({ isArchived: false }) })
-    return { value: { content: [{ type: 'text', text: found.text }], isError: found.isError } }
-  })
-  on('process.run', (_, e) => {
-    opened.push({ argv: e.argv, cwd: e.init?.cwd })
-    return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  on('fs.read', (_, e) => {
-    const text = files.get(e.path)
-    return text === undefined ? { deny: `ENOENT: ${e.path}` } : { value: text }
-  })
-  on('fs.write', (_, e) => {
-    files.set(e.path, e.text)
-    mtimes.set(e.path, ++tick)
-    return { value: undefined }
-  })
-  on('fs.list', (_, e) => {
-    const prefix = `${e.path}/`
-    const paths = [...files.keys()].filter(
-      path => path.startsWith(prefix) && !path.slice(prefix.length).includes('/'),
-    )
-    if (paths.length === 0) return { deny: `ENOENT: ${e.path}` }
-    return {
-      value: paths.map(path => ({
-        name: path.slice(prefix.length),
-        kind: 'file' as const,
-        size: 0,
-        mtimeMs: mtimes.get(path) ?? 0,
-        isLink: false,
-      })),
-    }
-  })
-
-  const put = (path: string, value: unknown) => {
-    files.set(path, JSON.stringify(value))
-    mtimes.set(path, ++tick)
-  }
-  const json = (path: string) => {
-    const text = files.get(path)
-    return text === undefined ? undefined : JSON.parse(text)
-  }
-
-  return { clock, files, played, opened, panes, commands, put, json }
-}
-
-// A promise the test settles when it chooses: a dialog the person has not answered yet.
-function held() {
-  let release = () => {}
-  const promise = new Promise<void>(resolve => (release = resolve))
-  return { promise, release }
-}
-
-const start = ($: Engine, isInteractive = false) =>
-  $.session.start({ cwd: '/Users/tester/code/billing', surface: 'desktop', isInteractive })
-
-const prompt = (
-  $: Engine,
-  kind: 'composer' | 'sdk' | 'task-notification' | 'scheduled-trigger' = 'composer',
-  extra: { text?: string; turnId?: string } = {},
-) =>
-  $.prompt.submit({
-    text: extra.text ?? 'go',
-    wait: false,
-    origin: { kind } as never,
-    ...(extra.turnId === undefined ? {} : { turnId: extra.turnId }),
-  })
-
-const stop = ($: Engine, tasks: Task[] = []) =>
-  $.classic.Stop({ stop_hook_active: false, background_tasks: tasks as never })
-
-const request = ($: Engine, tool: string) => $.classic.PermissionRequest({ tool_name: tool, tool_input: {} })
-
-const task = (id: string, type: string): Task => ({ id, type, status: 'running', description: id })
-
-// A main-loop turn that takes `ms` of wall-clock time.
-async function turn(
-  $: Engine,
-  w: ReturnType<typeof world>,
-  ms: number,
-  extra: {
-    reason?: 'answer' | 'aborted' | 'error' | 'refusal'
-    agentId?: string
-    tasks?: Task[]
-    // The whole turn's length, where it began before the last `ms` (a long tool call inside it).
-    durationMs?: number
-  } = {},
-) {
-  await w.clock.advance(ms)
-  const reason = extra.reason ?? 'answer'
-  if (reason !== 'aborted' && extra.agentId === undefined) await stop($, extra.tasks)
-  await $.turn.complete({
-    answer: 'Done.',
-    durationMs: extra.durationMs ?? ms,
-    isAborted: reason === 'aborted',
-    turnId: `t${ms}`,
-    ...(reason === 'refusal' ? { reason, refusal: { category: null, explanation: null } } : { reason }),
-    ...(extra.agentId === undefined ? {} : { agentId: extra.agentId }),
-  } as never)
-  await w.clock.settle()
-}
-
-// A model request of the main loop, after a tool call: it reads what the person typed over the turn.
-async function step($: Engine, turnId: string, index = 1) {
-  for await (const chunk of $.turn.step({ turnId, index, model: 'claude-opus-5-5', messageCount: 4 })) void chunk
-}
-
-const command = ($: Engine, args: string) =>
-  $.command.run({
-    command: 'chime',
-    args,
-    origin: { kind: 'composer' },
-    presentation: { isFullscreen: false, columns: 80 },
-  })
+// Hours pass in some tests, with a poll every 2 s: more than a test's usual time, on a busy Mac.
+const HOURS = { timeoutMs: 120_000 }
 
 test('a long turn chimes and posts a done entry with a link back', async ($, on) => {
-  const w = world(on)
+  const w = world(on, { surfaces: ['desktop'] })
   await start($)
   await w.clock.settle()
   await turn($, w, 60_000)
@@ -219,7 +23,8 @@ test('a long turn chimes and posts a done entry with a link back', async ($, on)
     isCleared: false,
     link: 'claude://claude.ai/epitaxy/local_me',
   })
-  expect(w.panes).toEqual(['chime-inbox'])
+  // The person who has this session open needs no inbox to find it.
+  expect(w.panes).toEqual([])
   expect(w.commands).toEqual([{ name: 'chime', immediate: true }])
 })
 
@@ -235,7 +40,7 @@ test('quick, interrupted and subagent turns stay quiet', async ($, on) => {
   expect(w.json(MINE)).toBeUndefined()
 })
 
-test('short wake-ups stay quiet, and each long turn chimes on its own', async ($, on) => {
+test('short wake-ups stay quiet, and each long turn chimes on its own', HOURS, async ($, on) => {
   const w = world(on)
   await start($)
   await turn($, w, 60_000)
@@ -395,7 +200,7 @@ test('the person hears their answer while other work runs on, and then the end o
   expect(w.json(MINE)).toMatchObject({ kind: 'done', detail: null, durationMs: 285_000 })
 })
 
-test('work that outlives a prompt that failed still chimes as it ends', async ($, on) => {
+test('work that outlives a prompt that failed still chimes as it ends', HOURS, async ($, on) => {
   const w = world(on)
   const fail = async () => {
     await $.turn.start({ text: 'go', turnId: 'f' })
@@ -736,6 +541,7 @@ test('/chime mute silences chimes but keeps the inbox', async ($, on) => {
 
 test('archived and deleted sessions leave the inbox', async ($, on) => {
   const w = world(on, {
+    surfaces: ['desktop'],
     sessions: {
       local_gone: { isError: true, text: 'Session local_gone not found.' },
       local_archived: { isError: false, text: JSON.stringify({ isArchived: true }) },
@@ -919,7 +725,7 @@ test('work that ends right behind the answer gives one chime, not two', async ($
 const ended = (id: string) =>
   `<task-notification>\n<task-id>${id}</task-id>\n<status>completed</status>\n</task-notification>`
 
-test('a shell whose report failed does not make a later quick turn chime for the wait', async ($, on) => {
+test('a shell whose report failed does not make a later quick turn chime for the wait', HOURS, async ($, on) => {
   const w = world(on)
   await start($)
   await prompt($)
@@ -956,7 +762,7 @@ test('a shell that ends after a failed prompt still chimes as it ends, for its w
   expect(w.json(MINE).durationMs).toBeGreaterThanOrEqual(600_000)
 })
 
-test('a session that fails again by itself shows why it stopped this time', async ($, on) => {
+test('a session that fails again by itself shows why it stopped this time', HOURS, async ($, on) => {
   const w = world(on)
   await start($)
   await prompt($)
@@ -974,7 +780,7 @@ test('a session that fails again by itself shows why it stopped this time', asyn
   })
 })
 
-test('work whose report failed does not hold the chime of later work for hours', async ($, on) => {
+test('work whose report failed does not hold the chime of later work for hours', HOURS, async ($, on) => {
   const w = world(on)
   await start($)
   await prompt($)

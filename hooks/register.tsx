@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Entry, EntryKind, Inbox, Prefs } from '../types'
+import type { Entry, EntryKind, Mark, Prefs, Row } from '../types'
 
 type Engine = EngineInterface
 type Sound = 'done' | 'attention'
@@ -16,11 +16,34 @@ type Call = {
   askedAt: number
   answeredAt: number
 }
+// What a file under ~/.claude/session-chime holds, and when it last changed.
+type Filed<T> = { value: T; mtimeMs: number }
+// A row put away: every post up to `at`, and the app's mark it was listed under. Without one, it went by its post
+// alone; null says that mark has gone since, so the next one shows.
+type Dismissal = { at: number; mark?: Mark | null }
+// What the desktop app says of a session, and when it was asked. `at` is when the session was last active or, for one
+// that waits for the person, since when it does.
+type Seen = {
+  mark: Mark | undefined
+  at: number
+  askedAt: number
+  title: string | undefined
+  cwd: string | undefined
+  link: string
+}
 
 const PANE = 'chime-inbox'
 const PANE_TITLE = 'Sessions waiting'
 const POLL_MS = 2000
-const LIVENESS_MS = 60_000
+// How often a session on screen asks the app what its sidebar shows, and how long an answer counts.
+const REFRESH_MS = 15_000
+const SEEN_MS = 60_000
+// The app's marks run behind the posts: it takes some seconds to sum a finished turn up.
+const LAG_MS = 20_000
+// The newest sessions, asked for in one go (the engine cuts an answer short somewhere past 100 of them), and how
+// many more are asked for by themselves.
+const LIST_LIMIT = 50
+const ASK_LIMIT = 10
 const MAX_AGE_MS = 24 * 60 * 60 * 1000
 const DEDUPE_MS = 3000
 // A call whose form a settings hook filled in is over this soon.
@@ -29,13 +52,22 @@ const SETTLE_MS = 200
 const ECHO_MS = 5000
 // About two lines of a row.
 const REASON_CHARS = 100
-const TITLE_WAIT_MS = 1500
+const ASK_WAIT_MS = 1500
+const LIST_WAIT_MS = 3000
+// How long after this session is opened the one the person came from may take to read its own row: the app closes that
+// one's view 400 ms later, and is asked about it then.
+const LEFT_MS = 2000
 const LINK = 'claude://claude.ai/epitaxy/'
 const SOUND: Record<Sound, string> = { done: 'sounds/done.wav', attention: 'sounds/attention.wav' }
 // Tools that always stop and wait for the person when the main loop calls them.
 const PERSON_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
-// Prompts the person sent: typed in the app or a terminal, or from a phone. In the app `sdk` is the app's own
-// follow-up: a session's first task from another session, a wake-up, a CI event, a restart after a limit.
+// The app's closing note of a turn, which says whether the work stops there until the person answers.
+const CLOSING_NOTE = 'mcp__ccd_turn__wrap_up'
+const ASKS = 'Waits for your answer'
+const MARKS = new Set<unknown>(['needs_input', 'failed', 'unread', 'working', 'idle'] satisfies Mark[])
+// Prompts the person sent: typed in the app or a terminal, picked on a card of the app, or from a phone. In the app
+// `sdk` is the app's own follow-up: a session's first task from another session, a wake-up, a CI event, a restart
+// after a limit.
 const PERSON_ORIGINS = new Set(['composer', 'bridge'])
 // Background work that may never end on its own: never wait for it before chiming.
 const OPEN_ENDED = new Set(['shell', 'monitor'])
@@ -73,10 +105,14 @@ const local = {
   dir: '',
   id: '',
   link: null as string | null,
+  // The session that started this one, if one did.
+  parentId: undefined as string | undefined,
   // A terminal takes a prompt typed over a running turn at once; the app, or another host, as a step reads it.
   isTerminal: false,
   cwd: '',
   lastSeenAt: 0,
+  // When the person last opened this session's view.
+  openedAt: 0,
   lastPingAt: 0,
   // Where a stretch of work began, while it waits on background agents or workflows.
   heldSince: undefined as number | undefined,
@@ -106,6 +142,8 @@ const local = {
   // Why this turn failed, and whether the last one did: a loop that keeps failing pings once.
   failure: null as string | null,
   isFailing: false,
+  // What this turn's closing note asks the person, where the work stops until they answer.
+  question: null as string | null,
   // Whether the person started this turn (and the next), so a shell's finish needs no chime; and whether
   // the session starts the next one itself (a report of background work, a schedule, the app).
   isTurnByPerson: false,
@@ -125,7 +163,11 @@ const local = {
   // does not say which of the server's open calls it is for, so it belongs to the server while any of them runs.
   forms: new Map<string, { count: number; isAsked: boolean }>(),
   writes: Promise.resolve(),
-  cache: new Map<string, { mtimeMs: number; value: unknown }>(),
+  cache: new Map<string, Filed<unknown>>(),
+  // What the app last said of each session, by id.
+  seen: new Map<string, Seen>(),
+  // The round of asking it that is under way, if any.
+  refreshing: undefined as Promise<void> | undefined,
 }
 
 export const register: Register = (on, options) => {
@@ -157,9 +199,25 @@ export const register: Register = (on, options) => {
     })
     await poll($)
     $.clock.every(POLL_MS, () => void poll($))
-    $.clock.every(LIVENESS_MS, () => void prune($))
+    $.clock.every(REFRESH_MS, () => void refresh($))
+    void refresh($)
     void refreshTitle($)
     return started
+  })
+
+  // The person opens this session's view: what changed while it was off screen shows at once, and what the session
+  // finished meanwhile is read.
+  on('session.attach', async ($, e, next) => {
+    local.openedAt = await $.clock.now()
+    const attached = await next(e)
+    if (!local.isOff) void refresh($).then(() => readOwn($)).catch(() => undefined)
+    return attached
+  })
+
+  // They leave it: what it finished before their eyes is read as well.
+  on('session.detach', async ($, e, next) => {
+    if (!local.isOff && e.reason === 'detach') void readOwn($).catch(() => undefined)
+    return next(e)
   })
 
   on('session.end', async ($, e, next) => {
@@ -178,6 +236,24 @@ export const register: Register = (on, options) => {
   // The person is back: this session no longer waits on them. System-started turns leave the row be.
   on('prompt.submit', async ($, e, next) => {
     if (local.isOff) return next(e)
+    // A chat channel brings the person's answer to a question, and the session that started this one may answer it for
+    // them: the app drops the question then. Which session that is, the app is asked anew: this message may have
+    // started the process, and the two may have been parted since.
+    const isFromChannel = e.origin.kind === 'channel'
+    if (isFromChannel || e.text.startsWith('<cross-session-message')) {
+      const asked = local.question
+      void enqueue(async () => {
+        const isStanding = (await ownRow($))?.isAsk === true
+        if (!isStanding && asked === null) return
+        if (!isFromChannel) {
+          await refreshTitle($)
+          if (!isFromParent(e.text)) return
+        }
+        // What this turn has asked since still counts.
+        if (local.question === asked) local.question = null
+        if (isStanding) await answerOwn($)
+      })
+    }
     if (e.isMeta === true) {
       // Not typed by the person (another session's message, the app's synthetic follow-up): a turn it starts
       // is the session's own, and runs none of the prompts the person queued.
@@ -216,7 +292,8 @@ export const register: Register = (on, options) => {
     // Back after a failure, they have seen the work before it.
     if (local.isFailing) local.heldSince = undefined
     local.isFailing = false
-    void enqueue(() => clearOwn($))
+    local.question = null
+    void enqueue(() => answerOwn($))
     void refreshTitle($)
     if (e.turnId === undefined) return next(e)
     // Typed over a running turn. The app, or another host, hands it over as the turn's next step reads it. A
@@ -244,6 +321,7 @@ export const register: Register = (on, options) => {
     local.running = ''
     local.launched = []
     local.failure = null
+    local.question = null
     local.answeredAt = 0
     local.isTurnByPerson = local.isNextTurnByPerson
     local.isNextTurnByPerson = false
@@ -258,7 +336,7 @@ export const register: Register = (on, options) => {
     local.typedOver.clear()
     if (isQueued) {
       local.isTurnByPerson = true
-      void enqueue(() => clearOwn($))
+      void enqueue(() => answerOwn($))
     }
     return next(e)
   })
@@ -355,32 +433,47 @@ export const register: Register = (on, options) => {
       local.heldSince = undefined
       local.goneSince = undefined
     }
-    const turnMs = Math.min(e.durationMs, now - local.answeredAt)
-    const ranMs = isBusy ? turnMs : Math.max(now - startedAt, shellRanMs)
     const kind: EntryKind = e.reason === 'answer' ? 'done' : 'error'
+    const question = kind === 'done' ? local.question : null
+    const turnMs = Math.min(e.durationMs, now - local.answeredAt)
+    // A question the session comes to by itself stops the whole stretch, whatever else still runs.
+    const isPart = isBusy && (question === null || local.isTurnByPerson)
+    const ranMs = isPart ? turnMs : Math.max(now - startedAt, shellRanMs)
     const isFailingStill = kind === 'error' && local.isFailing
     local.isFailing = kind === 'error'
     // A failure is news however soon it came. An answer is after some work, and while the rest still runs
-    // only to the person who asked for it: turns the session started itself stay quiet until the end.
-    const isNews = kind === 'error' ? !isFailingStill : ranMs >= local.minMs && (!isBusy || local.isTurnByPerson)
+    // only to the person who asked for it: turns the session started itself stay quiet until the end, unless they
+    // end on a question.
+    const isNews =
+      kind === 'error' ? !isFailingStill : ranMs >= local.minMs && (!isBusy || local.isTurnByPerson || question !== null)
     const detail =
       e.reason === 'refusal' ? 'Stopped: the model declined'
       : kind === 'error' ? `Stopped: ${local.failure ?? 'an error'}`
+      : question !== null ? question
       : isBusy ? `Answered, ${running} still running`
       : null
     if (!isNews) {
       // Still failing by itself: no second ping, but the row comes back, saying why this time.
       if (isFailingStill) await enqueue(() => restoreOwn($, detail))
+      // Too short to be news, but the row of a question that waits says what the session asks by now.
+      else if (question !== null) await enqueue(() => rewordOwn($, question))
       return result
     }
-    const isEcho = kind === 'done' && now - local.lastDoneAt < ECHO_MS
+    // The question stands already, and other work still runs: one ping as it comes up and one at the end are enough.
+    // Read from the file as it is: a question whose row was cleared stays quiet as well.
+    const stood = question !== null && isBusy && !local.isTurnByPerson ? await readJson<Entry>($, ownPath()) : undefined
+    if (stood?.isAsk === true && !stood.isCleared && stood.detail === question) return result
+    const isEcho = kind === 'done' && question === null && now - local.lastDoneAt < ECHO_MS
     if (kind === 'done') local.lastDoneAt = now
-    if (!isEcho) await chime($, kind === 'done' ? 'done' : 'attention')
+    if (!isEcho) await chime($, kind === 'done' && question === null ? 'done' : 'attention')
     await refreshTitle($)
     await enqueue(async () => {
+      const own = await ownRow($)
       // A background agent's dialog may still be open: its row stays, as that is what holds the session up.
-      const own = await readJson<Entry>($, ownPath())
-      if (own?.kind !== 'input' || own.isCleared) await post($, kind, ranMs, detail)
+      if (question === null && own?.kind === 'input' && isAsking()) return
+      // A question that nobody has answered stands, whatever else the session finishes meanwhile.
+      const asked = question ?? (kind === 'done' && own?.isAsk === true ? own.detail ?? ASKS : null)
+      await post($, kind, ranMs, asked ?? detail, asked !== null)
     })
     return result
   })
@@ -403,8 +496,10 @@ export const register: Register = (on, options) => {
     }
     try {
       const answer = await next(e)
+      const isOwnDone = call.agentId === undefined && answer.deny === undefined && answer.isError !== true
+      if (call.tool === CLOSING_NOTE && isOwnDone) local.question = questionOf(e)
       // A workflow runs on in the background once launched.
-      if (call.tool === 'Workflow' && call.agentId === undefined && answer.deny === undefined && answer.isError !== true) {
+      if (call.tool === 'Workflow' && isOwnDone) {
         const id = (answer.result as { taskId?: unknown } | undefined)?.taskId
         local.launched.push({ id: typeof id === 'string' ? id : undefined, type: 'workflow' })
       }
@@ -428,7 +523,7 @@ export const register: Register = (on, options) => {
         // Refused, or a question answered: the call's end is the answer.
         const answeredAt = call.answeredAt || (await $.clock.now())
         local.answeredAt = Math.max(local.answeredAt, answeredAt)
-        if (!isAsking()) void enqueue(() => clearOwn($, 'input'))
+        if (!isAsking()) void enqueue(() => answerOwn($, 'input'))
       }
     }
   })
@@ -488,7 +583,7 @@ export const register: Register = (on, options) => {
       form.count -= 1
       if (form.count === 0) local.forms.delete(prefix)
       local.answeredAt = await $.clock.now()
-      if (!isAsking()) void enqueue(() => clearOwn($, 'input'))
+      if (!isAsking()) void enqueue(() => answerOwn($, 'input'))
     }
     return next(e)
   })
@@ -547,8 +642,8 @@ export const register: Register = (on, options) => {
     const { Box, Button, Text } = table
     const { entries, now } = await read($, inbox)
     const { isMuted } = await read($, prefs)
-    const waiting = entries.filter(entry => entry.kind !== 'done')
-    const finished = entries.filter(entry => entry.kind === 'done')
+    const waiting = entries.filter(needsPerson)
+    const finished = entries.filter(entry => !needsPerson(entry))
     // The terminal draws no Svg: there the status is a glyph.
     const icon = (status: keyof typeof ICON, size = 16) =>
       'Svg' in table ? (
@@ -560,7 +655,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" flexGrow={1} minWidth={0}>
         <Text weight="semibold" wrap="truncate">{entry.title}</Text>
         {isUrgent && (
-          <Text size="footnote" weight="medium" color={ICON[entry.kind].theme}>{detailOf(entry)}</Text>
+          <Text size="footnote" weight="medium" color={ICON[iconOf(entry)].theme}>{detailOf(entry)}</Text>
         )}
         {!isUrgent && entry.detail && <Text size="footnote">{entry.detail}</Text>}
         <Text size="footnote" dimColor>{metaOf(entry, now)}</Text>
@@ -600,7 +695,7 @@ export const register: Register = (on, options) => {
             <Text size="caption" weight="semibold" dimColor>{`NEEDS YOU · ${waiting.length}`}</Text>
             {waiting.map(entry => (
               <Box flexDirection="row" gap="sm" alignItems="flex-start" borderStyle="round" borderDimColor paddingX="sm" paddingY="xs">
-                {icon(entry.kind)}
+                {icon(iconOf(entry))}
                 {text(entry, true)}
                 <Button key={entry.id} label="Open" variant="primary" onPress={() => jump($, entry)} />
               </Box>
@@ -622,7 +717,11 @@ export const register: Register = (on, options) => {
         {entries.length > 0 && (
           <Box flexDirection="row" gap="sm" alignItems="center">
             <Button key="clear" label="Clear all" onPress={() => dismiss($, entries)} />
-            <Text size="footnote" dimColor>Rows clear when you reply.</Text>
+            <Text size="footnote" dimColor>
+              {local.link === null
+                ? 'Rows clear when you reply.'
+                : 'Rows clear once you read or answer them, a terminal’s when you reply there.'}
+            </Text>
           </Box>
         )}
       </Box>
@@ -688,9 +787,9 @@ async function readJson<T>($: Engine, path: string): Promise<T | undefined> {
   }
 }
 
-// Every *.json under `sub`, read again only when its mtime moved.
-async function listJson<T>($: Engine, sub: string): Promise<Map<string, T>> {
-  const found = new Map<string, T>()
+// Every *.json under `sub`, by the session it is about, read again only when its mtime moved.
+async function listJson<T>($: Engine, sub: string): Promise<Map<string, Filed<T>>> {
+  const found = new Map<string, Filed<T>>()
   let files
   try {
     files = await $.fs.list(`${local.dir}/${sub}`)
@@ -699,35 +798,141 @@ async function listJson<T>($: Engine, sub: string): Promise<Map<string, T>> {
   }
   for (const file of files) {
     if (file.kind !== 'file' || !file.name.endsWith('.json')) continue
+    const id = file.name.slice(0, -'.json'.length)
     const path = `${local.dir}/${sub}/${file.name}`
     const hit = local.cache.get(path)
     if (hit?.mtimeMs === file.mtimeMs) {
-      found.set(file.name, hit.value as T)
+      found.set(id, hit as Filed<T>)
       continue
     }
     const value = await readJson<T>($, path)
     if (value === undefined) continue
-    local.cache.set(path, { mtimeMs: file.mtimeMs, value })
-    found.set(file.name, value)
+    const filed = { value, mtimeMs: file.mtimeMs }
+    local.cache.set(path, filed)
+    found.set(id, filed)
   }
   return found
 }
 
-async function loadEntries($: Engine): Promise<Entry[]> {
-  const posted = await listJson<Entry>($, 'sessions')
-  const dismissed = await listJson<{ at: number }>($, 'dismissed')
+async function loadFiles($: Engine) {
+  return { posted: await listJson<Entry>($, 'sessions'), dismissed: await listJson<Dismissal>($, 'dismissed') }
+}
+
+// The inbox's rows, newest first, and the time of the newest one that another session posted.
+async function loadRows($: Engine): Promise<{ rows: Row[]; newsAt: number }> {
+  const { posted, dismissed } = await loadFiles($)
   const now = await $.clock.now()
-  return [...posted]
-    .filter(([name, entry]) => {
-      const isDismissed = (dismissed.get(name)?.at ?? -1) >= entry.at
-      return !entry.isCleared && !isDismissed && now - entry.at < MAX_AGE_MS
-    })
-    .map(([, entry]) => entry)
-    .sort((a, b) => b.at - a.at)
+  const rows: Row[] = []
+  let newsAt = 0
+  for (const id of new Set([...posted.keys(), ...local.seen.keys()])) {
+    const post = posted.get(id)
+    const gone = dismissed.get(id)
+    const seen = seenOf(id, now)
+    const row = rowOf(id, post, gone, seen)
+    if (row === undefined) continue
+    // The person has this session before them: only what it waits for is worth a row here.
+    if (id === local.id && seen !== undefined && !isAsked(row)) continue
+    if (!isStanding(row.mark) && now - row.at >= MAX_AGE_MS) continue
+    rows.push(seen?.title === undefined ? row : { ...row, title: seen.title })
+    if (id !== local.id) newsAt = Math.max(newsAt, liveOf(post, gone)?.at ?? 0)
+  }
+  return { rows: rows.sort((a, b) => b.at - a.at), newsAt }
+}
+
+// A session's post, while nobody replied to it or put its row away.
+function liveOf(post: Filed<Entry> | undefined, gone: Filed<Dismissal> | undefined): Entry | undefined {
+  if (post === undefined || post.value.isCleared) return undefined
+  return (gone?.value.at ?? -1) >= post.value.at ? undefined : post.value
+}
+
+// This session's own.
+async function ownRow($: Engine): Promise<Entry | undefined> {
+  const { posted, dismissed } = await loadFiles($)
+  return liveOf(posted.get(local.id), dismissed.get(local.id))
+}
+
+function seenOf(id: string, now: number): Seen | undefined {
+  const seen = local.seen.get(id)
+  return seen !== undefined && now - seen.askedAt < SEEN_MS ? seen : undefined
+}
+
+// The app's mark on a session, or undefined where its post knows better: the mark may still be the one from before
+// that last changed. Only that finished work waits for an answer is news of the app's own, however soon.
+function markOf(post: Filed<Entry> | undefined, seen: Seen | undefined): Mark | undefined {
+  if (seen === undefined || post === undefined || post.mtimeMs < seen.askedAt - LAG_MS) return seen?.mark
+  const isSummedUp = seen.mark === 'needs_input' && post.value.kind === 'done' && !post.value.isCleared
+  return isSummedUp && post.mtimeMs < seen.askedAt ? seen.mark : undefined
+}
+
+// The row a session gets, if any: what it posted, as far as the app's mark bears it out, or what the mark alone says.
+function rowOf(
+  id: string,
+  post: Filed<Entry> | undefined,
+  gone: Filed<Dismissal> | undefined,
+  seen: Seen | undefined,
+): Row | undefined {
+  const live = liveOf(post, gone)
+  const mark = markOf(post, seen)
+  if (seen === undefined || mark === undefined) return live
+  // Read, or replied to.
+  if (mark === 'idle') return undefined
+  // At work: what it finished before is still to be read, but no dialog is up any more.
+  if (mark === 'working') return live?.kind === 'input' ? undefined : live
+  // Put away under this very mark; before any mark was known, with a post that told of the same; or read since the
+  // app was asked.
+  const isTold = post?.value.isCleared === false && (mark === 'unread' || needsPerson(post.value))
+  const isPutAway =
+    gone !== undefined &&
+    (gone.value.mark === mark ||
+      (gone.value.mark === undefined && isTold) ||
+      (mark === 'unread' && gone.mtimeMs >= seen.askedAt))
+  if (live === undefined && isPutAway) return undefined
+  // A dialog's words say nothing of a session that has ended since.
+  const said = live?.kind === 'input' && mark !== 'needs_input' ? undefined : live
+  const row: Row = said !== undefined ? { ...said, mark } : {
+    id,
+    title: post?.value.title ?? folderOf(seen.cwd ?? '') ?? 'A session',
+    cwd: seen.cwd ?? '',
+    kind: 'done',
+    // Never older than the post, or putting this row away would leave that.
+    at: Math.max(seen.at, post?.value.at ?? 0),
+    durationMs: 0,
+    isCleared: false,
+    link: seen.link,
+    detail: null,
+    mark,
+  }
+  if (mark === 'needs_input') {
+    if (said === undefined) return { ...row, kind: 'input' }
+    return needsPerson(said) ? row : { ...row, detail: ASKS, isAsk: true }
+  }
+  if (mark === 'failed') return said?.kind === 'error' ? row : { ...row, kind: 'error', detail: 'Failed' }
+  // Whatever still ran as it answered is over.
+  return needsPerson(row) ? row : { ...row, detail: null }
+}
+
+// Whether a row belongs with those that need the person: a dialog, a question or a stop.
+function needsPerson(entry: Entry): boolean {
+  return entry.kind !== 'done' || entry.isAsk === true
+}
+
+// Whether a session waits for an answer, which reading its row does not give.
+function isAsked(entry: Entry): boolean {
+  return needsPerson(entry) && entry.kind !== 'error'
+}
+
+// Whether the app keeps a mark until the person acts: a look at the session takes off neither a question nor a failure,
+// and time only after a week.
+function isStanding(mark: Mark | undefined): boolean {
+  return mark === 'needs_input' || mark === 'failed'
+}
+
+function iconOf(entry: Entry): EntryKind {
+  return isAsked(entry) ? 'input' : entry.kind
 }
 
 async function poll($: Engine) {
-  const entries = await loadEntries($)
+  const { rows: entries, newsAt } = await loadRows($)
   const shared = await readJson<Prefs>($, `${local.dir}/prefs.json`)
   const now = await $.clock.now()
   const current = await read($, inbox)
@@ -740,31 +945,185 @@ async function poll($: Engine) {
   if (shared && (shared.isMuted !== mine.isMuted || shared.volume !== mine.volume)) {
     await update($, prefs, () => shared)
   }
-  const newest = Math.max(0, ...entries.map(entry => entry.at))
-  if (newest > local.lastSeenAt) {
-    local.lastSeenAt = newest
-    if (local.shouldAutoOpen) await $.ui.open({ id: PANE, title: PANE_TITLE })
+  if (newsAt > local.lastSeenAt) {
+    const seenAt = local.lastSeenAt
+    local.lastSeenAt = newsAt
+    if (local.shouldAutoOpen) void openPane($, seenAt).catch(() => undefined)
   }
 }
 
-// Rows of sessions that were archived or deleted leave every inbox.
-async function prune($: Engine) {
-  const { entries } = await read($, inbox)
-  for (const entry of entries) {
-    if (entry.link === null || entry.id === local.id) continue
-    const found = await ask($, entry.id)
-    if (found === undefined) continue
-    const isGone = found.isError ? /not found/i.test(found.text) : parseField(found.text, 'isArchived') === true
-    if (isGone) await $.fs.write(`${local.dir}/dismissed/${entry.id}.json`, JSON.stringify({ at: entry.at }))
+// News of another session opens the inbox where the person is looking, and nowhere else; terminals cannot say, so there
+// it opens in every one. What they watched finish in the session they have just come from is no news: its row is gone a
+// moment later.
+async function openPane($: Engine, seenAt: number) {
+  // Open here already, or waiting for a wider terminal, it shows the row by itself, and it stays closed if they close it
+  // in a moment.
+  if ((await $.ui.panes().catch(() => [])).some(pane => pane.id === PANE)) return
+  // Never longer, though the clock was set back meanwhile.
+  const leftMs = Math.min(LEFT_MS, local.openedAt + LEFT_MS - (await $.clock.now()))
+  if (leftMs > 0) await $.clock.sleep(leftMs)
+  if (!(await isOnScreen($)) || (await loadRows($)).newsAt <= seenAt) return
+  // The app may have taken its time to say so: they may have gone on since.
+  if (local.link === null || (await isAttached($))) await $.ui.open({ id: PANE, title: PANE_TITLE })
+}
+
+async function isOnScreen($: Engine): Promise<boolean> {
+  if (local.link === null) return true
+  if (!(await isAttached($))) return false
+  const found = await answerOf($, $.mcp.call('ccd_window', 'get_window_layout', {}), ASK_WAIT_MS)
+  const layout = fieldsOf(found?.text ?? '')
+  const shownIn = textOf((layout.this_session as Fields | undefined)?.shown_in) ?? ''
+  return shownIn !== 'not on screen' && !shownIn.includes('behind an expanded pane')
+}
+
+// Whether a view of this session is open in the app, on this Mac or on a phone.
+async function isAttached($: Engine): Promise<boolean> {
+  try {
+    return (await $.session.surfaces()).length > 0
+  } catch {
+    return true
   }
 }
 
-// The desktop's record of a session, or undefined when it does not answer in time.
-async function ask($: Engine, sessionId: string): Promise<{ isError: boolean; text: string } | undefined> {
+// Brings the inbox in line with the app's sidebar, for a session somebody has open, one round at a time.
+function refresh($: Engine): Promise<void> {
+  local.refreshing ??= followApp($).finally(() => (local.refreshing = undefined))
+  return local.refreshing
+}
+
+async function followApp($: Engine) {
+  if (local.link === null) return
+  try {
+    if (!(await isAttached($))) return
+    await askApp($)
+    await tidy($)
+    await poll($)
+  } catch {
+    // Cut off by a reload, say: the next one tries again.
+  }
+}
+
+// Asks the app for its marks: on the newest sessions in one go, on this one, and one by one on those with a row that
+// are not among them. Rows of sessions that were archived or deleted leave every inbox.
+async function askApp($: Engine) {
+  const askedAt = await $.clock.now()
+  const [listed, own] = await Promise.all([
+    answerOf($, $.mcp.call('ccd_session_mgmt', 'list_sessions', { limit: LIST_LIMIT }), LIST_WAIT_MS),
+    askSession($, 'self'),
+  ])
+  const list = listed === undefined || listed.isError ? undefined : listOf(listed.text)
+  const { posted, dismissed } = await loadFiles($)
+  const live = new Map<string, Entry>()
+  for (const [id, post] of posted) {
+    const entry = liveOf(post, dismissed.get(id))
+    if (entry !== undefined) live.set(id, entry)
+  }
+  // The last answers hold where this one says nothing.
+  const seen = new Map([...local.seen].filter(([id]) => list === undefined || live.has(id)))
+  const answered = new Set<string>()
+  const note = (id: unknown, row: Fields) => {
+    // It names files here.
+    if (typeof id !== 'string' || !/^[\w-]+$/.test(id)) return
+    const mark = markIn(row)
+    const before = seenOf(id, askedAt)
+    answered.add(id)
+    // Its window was too busy to say: the last mark holds while it counts.
+    if (mark === undefined && before?.mark !== undefined) {
+      seen.set(id, before)
+      return
+    }
+    const link = textOf(row.link)
+    seen.set(id, {
+      mark,
+      // Other work of a waiting session may go on: it waits since it got the mark.
+      at: mark === 'needs_input' && before?.mark === mark ? before.at : (timeOf(row.lastActivityAt) ?? askedAt),
+      askedAt,
+      title: textOf(row.title),
+      cwd: textOf(row.cwd),
+      link: link?.startsWith('claude://') ? link : LINK + id,
+    })
+  }
+  for (const row of list ?? []) note(row.sessionId, row)
+  if (own?.isError === false) note(local.id, fieldsOf(own.text))
+  const left = [...live]
+    .filter(([id, entry]) => id !== local.id && entry.link !== null && !answered.has(id))
+    .filter(([id, entry]) => askedAt - entry.at < MAX_AGE_MS || isStanding(seen.get(id)?.mark))
+    .sort(([a], [b]) => (seen.get(a)?.askedAt ?? 0) - (seen.get(b)?.askedAt ?? 0))
+    .slice(0, ASK_LIMIT)
+  await Promise.all(
+    left.map(async ([id, entry]) => {
+      const found = await askSession($, id)
+      if (found === undefined) return
+      const row = fieldsOf(found.text)
+      const isGone = found.isError ? /not found/i.test(found.text) : row.isArchived === true
+      if (isGone) await putAway($, id, { at: entry.at })
+      else if (!found.isError) note(id, row)
+    }),
+  )
+  // A side chat held up by an approval has a row of its own here. Where the sidebar shows none, the app marks the
+  // session it belongs to as well.
+  for (const row of list ?? []) {
+    const isHeldUp = row.sideChat === true && row.isRunning === true && row.state === 'needs_input'
+    const parent = isHeldUp && row.nestedUnder === undefined ? seen.get(String(row.startedBy)) : undefined
+    if (parent?.mark === 'needs_input') parent.mark = undefined
+  }
+  local.seen = seen
+}
+
+// What the person has read leaves every inbox for good: the app says so of the other sessions, while this one, on
+// screen, counts as read there even with nobody looking. A row put away under a mark comes back with the next one, once
+// that mark has gone.
+async function tidy($: Engine) {
+  const { posted, dismissed } = await loadFiles($)
+  const now = await $.clock.now()
+  for (const id of local.seen.keys()) {
+    const post = posted.get(id)
+    const gone = dismissed.get(id)
+    const seen = seenOf(id, now)
+    const mark = markOf(post, seen)
+    if (seen === undefined || mark === undefined) continue
+    const live = liveOf(post, gone)
+    const under = gone?.value.mark
+    const isOver = under === undefined ? mark === 'idle' : under !== null && under !== mark
+    if (mark === 'idle' && live !== undefined && id !== local.id) {
+      await putAway($, id, { at: live.at, mark: null })
+    } else if (gone !== undefined && isOver && gone.mtimeMs < seen.askedAt) {
+      // A mark from before it was put away would not tell: the app may have missed an answer here since.
+      await putAway($, id, { at: gone.value.at, mark: null })
+    }
+  }
+}
+
+// The person has this session's view before them, or had it until now: what it finished before is read, also while
+// other work of it runs on. Where it waits or has failed, the row stays, and where the app counts it as unread: the
+// app may have opened or left it by itself, with nobody looking.
+async function readOwn($: Engine) {
+  const askedAt = await $.clock.now()
+  const found = local.link === null ? undefined : await askSession($, 'self')
+  const state = found?.isError === false ? markIn(fieldsOf(found.text)) : undefined
+  const mark = state ?? seenOf(local.id, askedAt)?.mark
+  if (isStanding(mark) || mark === 'unread') return
+  await enqueue(async () => {
+    const own = await ownRow($)
+    if (own === undefined || own.at > askedAt || needsPerson(own)) return
+    await putAway($, local.id, { at: own.at, mark: null })
+  })
+}
+
+// What the app says of one session, or undefined when it does not answer in time.
+function askSession($: Engine, sessionId: string) {
+  return answerOf($, $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: sessionId }), ASK_WAIT_MS)
+}
+
+async function answerOf(
+  $: Engine,
+  call: ReturnType<Engine['mcp']['call']>,
+  waitMs: number,
+): Promise<{ isError: boolean; text: string } | undefined> {
   const stop = new AbortController()
   const found = await Promise.race([
-    $.mcp.call('ccd_session_mgmt', 'get_session', { session_id: sessionId }).catch(() => undefined),
-    $.clock.sleep(TITLE_WAIT_MS, { signal: stop.signal }).then(
+    call.catch(() => undefined),
+    $.clock.sleep(waitMs, { signal: stop.signal }).then(
       () => undefined,
       () => undefined,
     ),
@@ -774,20 +1133,64 @@ async function ask($: Engine, sessionId: string): Promise<{ isError: boolean; te
   return { isError: found.isError, text: found.content.find(block => block.type === 'text')?.text ?? '' }
 }
 
-function parseField(text: string, field: string): unknown {
+type Fields = Record<string, unknown>
+
+// The JSON an answer of the app starts with: a note in words may follow it.
+function parseAnswer(text: string): unknown {
+  const end = /^[\]}]/m.exec(text)
   try {
-    return (JSON.parse(text) as Record<string, unknown>)[field]
+    return JSON.parse(end === null ? text : text.slice(0, end.index + 1))
   } catch {
     return undefined
   }
 }
 
-// The desktop's own title for this session, kept for posts that cannot wait for it.
+function isFields(value: unknown): value is Fields {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function fieldsOf(text: string): Fields {
+  const value = parseAnswer(text)
+  return isFields(value) ? value : {}
+}
+
+// The app's session list, or undefined when the answer is not one.
+function listOf(text: string): Fields[] | undefined {
+  if (text.startsWith('No other sessions found')) return []
+  const value = parseAnswer(text)
+  return Array.isArray(value) ? value.filter(isFields) : undefined
+}
+
+// The mark in what the app says of a session, if it is one this mod knows.
+function markIn(row: Fields): Mark | undefined {
+  return MARKS.has(row.state) ? (row.state as Mark) : undefined
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function timeOf(value: unknown): number | undefined {
+  const at = typeof value === 'string' ? Date.parse(value) : Number.NaN
+  return Number.isNaN(at) ? undefined : at
+}
+
+// The desktop's own title for this session, kept for posts that cannot wait for it, and the session that started it,
+// unless the two were parted since.
 async function refreshTitle($: Engine) {
   if (local.link === null) return
-  const found = await ask($, 'self')
-  const named = found === undefined || found.isError ? undefined : parseField(found.text, 'title')
-  if (typeof named === 'string' && named !== '') await update($, title, () => named)
+  const found = await askSession($, 'self')
+  if (found === undefined || found.isError) return
+  const own = fieldsOf(found.text)
+  local.parentId = own.detached === true ? undefined : textOf(own.parentSessionId)
+  const named = textOf(own.title)
+  if (named !== undefined) await update($, title, () => named)
+}
+
+// Whether a message is from the session that started this one, by the tag the app puts around it.
+function isFromParent(text: string): boolean {
+  const tag = /^<cross-session-message\b[^>]*>/.exec(text)?.[0]
+  return local.parentId !== undefined && tag?.includes(`"${local.parentId}"`) === true
 }
 
 function play($: Engine, sound: Sound, volume: number) {
@@ -811,10 +1214,10 @@ function ownPath(): string {
   return `${local.dir}/sessions/${local.id}.json`
 }
 
-async function post($: Engine, kind: EntryKind, durationMs: number, detail: string | null = null) {
+async function post($: Engine, kind: EntryKind, durationMs: number, detail: string | null = null, isAsk = false) {
   const entry: Entry = {
     id: local.id,
-    title: (await read($, title)) || local.cwd.split('/').filter(Boolean).at(-1) || 'A session',
+    title: (await read($, title)) || folderOf(local.cwd) || 'A session',
     cwd: local.cwd,
     kind,
     at: await $.clock.now(),
@@ -822,8 +1225,20 @@ async function post($: Engine, kind: EntryKind, durationMs: number, detail: stri
     isCleared: false,
     link: local.link,
     detail,
+    ...(isAsk ? { isAsk } : {}),
   }
   await $.fs.write(ownPath(), JSON.stringify(entry))
+  await poll($)
+}
+
+// The person replied, or answered a dialog: the app's mark goes with that, and a row put away under it comes back with
+// the next one, however soon.
+async function answerOwn($: Engine, onlyKind?: EntryKind) {
+  const seen = local.seen.get(local.id)
+  if (seen !== undefined) seen.mark = undefined
+  const gone = (await loadFiles($)).dismissed.get(local.id)?.value
+  if (gone?.mark) await putAway($, local.id, { at: gone.at, mark: null })
+  await clearOwn($, onlyKind, false)
   await poll($)
 }
 
@@ -843,11 +1258,13 @@ async function restoreOwn($: Engine, detail: string | null) {
   await poll($)
 }
 
-async function dismiss($: Engine, entries: readonly Entry[]) {
-  for (const entry of entries) {
-    await $.fs.write(`${local.dir}/dismissed/${entry.id}.json`, JSON.stringify({ at: entry.at }))
-  }
+async function dismiss($: Engine, rows: readonly Row[]) {
+  for (const row of rows) await putAway($, row.id, { at: row.at, mark: row.mark })
   await poll($)
+}
+
+function putAway($: Engine, id: string, dismissal: Dismissal) {
+  return $.fs.write(`${local.dir}/dismissed/${id}.json`, JSON.stringify(dismissal))
 }
 
 // A dialog is up for the person: ping (once for a burst of them) and post the row.
@@ -869,6 +1286,14 @@ async function markAnswered($: Engine, toolUseId: string, durationMs: number | u
 }
 
 // Keeps the row's time, so no pane pops open again and a dismissal still holds.
+async function rewordOwn($: Engine, question: string) {
+  const own = await ownRow($)
+  if (own?.isAsk !== true || own.detail === question) return
+  await $.fs.write(ownPath(), JSON.stringify({ ...own, detail: question }))
+  await poll($)
+}
+
+// Keeps the row's time, so no pane pops open again and a dismissal still holds.
 async function retitleOwn($: Engine) {
   const named = await read($, title)
   const entry = await readJson<Entry>($, ownPath())
@@ -877,16 +1302,18 @@ async function retitleOwn($: Engine) {
   await poll($)
 }
 
-async function jump($: Engine, entry: Entry) {
-  await dismiss($, [entry])
-  if (entry.link === null) {
-    $.ui.toast(`${entry.title} runs in a terminal; switch to it there.`)
-    return
+// Goes to a session. Its row goes with that, unless it waits for an answer.
+async function jump($: Engine, row: Row) {
+  if (row.link === null) {
+    $.ui.toast(`${row.title} runs in a terminal; switch to it there.`)
+  } else {
+    const opened = await $.process.run(['open', row.link], { cwd: '/' }).catch(() => undefined)
+    if (opened?.exitCode !== 0) {
+      $.ui.toast(`Couldn't switch to ${row.title}. Open it from the sidebar.`)
+      return
+    }
   }
-  const opened = await $.process.run(['open', entry.link], { cwd: '/' }).catch(() => undefined)
-  if (opened?.exitCode !== 0) {
-    $.ui.toast(`Couldn't switch to ${entry.title}. Open it from the sidebar.`)
-  }
+  if (!isAsked(row)) await dismiss($, [row])
 }
 
 // What a waiting session wants, in the words its row shows.
@@ -902,7 +1329,19 @@ function waitingOn(tool: string): string {
 
 // Why a turn failed, in the engine's own words ("You've hit your weekly limit · resets Dec 3 at 11pm").
 function failureText(message = ''): string | null {
-  const line = (message.split('\n')[0] ?? '').replace(/^API Error: /, '').trim()
+  return lineOf(message.replace(/^API Error: /, ''))
+}
+
+// What a turn's closing note asks the person, if the work stops there until they answer.
+function questionOf(note: unknown): string | null {
+  const { ask, blocked } = isFields(note) ? note : {}
+  if (blocked !== true && blocked !== 'true') return null
+  return lineOf(textOf(ask)?.trim() ?? '') ?? ASKS
+}
+
+// The first line of a text, as far as a row has room for it.
+function lineOf(text: string): string | null {
+  const line = (text.split('\n')[0] ?? '').trim()
   return line.length > REASON_CHARS ? `${line.slice(0, REASON_CHARS - 1)}…` : line || null
 }
 
@@ -929,14 +1368,14 @@ function countText(types: string[]): string {
   return [...counts].map(([name, count]) => `${count} ${name}${count === 1 ? '' : 's'}`).join(' and ')
 }
 
-// Entries posted before 0.3.0 carry no detail.
+// Entries posted before 0.3.0 carry no detail, nor do rows that only the app tells of, unless they failed.
 function detailOf(entry: Entry): string {
-  return entry.detail ?? (entry.kind === 'input' ? 'Needs your input' : 'Stopped on an error')
+  return entry.detail ?? { input: 'Needs your input', error: 'Stopped on an error', done: ASKS }[entry.kind]
 }
 
 // The folder (unless the title already says it), the age and, where work was done, how long it ran.
 function metaOf(entry: Entry, now: number): string {
-  const folder = entry.cwd.split('/').filter(Boolean).at(-1)
+  const folder = folderOf(entry.cwd)
   return [
     folder === entry.title ? undefined : folder,
     agoText(now - entry.at),
@@ -946,6 +1385,10 @@ function metaOf(entry: Entry, now: number): string {
     .join(' · ')
 }
 
+function folderOf(path: string): string | undefined {
+  return path.split('/').filter(Boolean).at(-1)
+}
+
 function svg(icon: { stroke: string; paths: string }): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="${icon.stroke}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${icon.paths}</svg>`
 }
@@ -953,7 +1396,8 @@ function svg(icon: { stroke: string; paths: string }): string {
 function agoText(ms: number): string {
   if (ms < 60_000) return 'just now'
   if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ago`
-  return `${Math.floor(ms / 3_600_000)}h ago`
+  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)}h ago`
+  return `${Math.floor(ms / 86_400_000)}d ago`
 }
 
 function ranText(ms: number): string {
